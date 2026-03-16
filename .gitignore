@@ -30,3 +30,9 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# ignore all JSON files in library/
+json/*.json
+
+# keep the folder itself (empty folders are not tracked, so sometimes you can add a placeholder .gitkeep)
+!json/.gitkeep
