@@ -2,10 +2,9 @@ package process
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
+	"go-brainz/config"
 	"go-brainz/model"
-	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -31,25 +30,22 @@ func getAlbumInfo(folder string) (string, int, error) {
 	re := regexp.MustCompile(`^(.*)\s+\((\d{4})\)$`)
 	matches := re.FindStringSubmatch(folder)
 
-	fmt.Println(folder)
-	if matches == nil {
-		return "", 0, errors.New("invalid album folder format")
+	if matches != nil {
+		name := strings.TrimSpace(matches[1])
+		year, err := strconv.Atoi(matches[2])
+		if err != nil {
+			return "", 0, err
+		}
+		return name, year, nil
 	}
 
-	name := strings.TrimSpace(matches[1])
-
-	year, err := strconv.Atoi(matches[2])
-	if err != nil {
-		return "", 0, err
-	}
-
-	return name, year, nil
+	// fallback: no year, just use folder name
+	return folder, 0, nil
 }
 
 func SyncLibrary() {
-	musicRoot := "/mnt/vault/Music"
 
-	entries, err := os.ReadDir(musicRoot)
+	entries, err := os.ReadDir(config.MusicRoot)
 	checkFatal(err)
 
 	var artists []model.Artist
@@ -63,31 +59,36 @@ func SyncLibrary() {
 		}
 	}
 
-	// limit for testing
-	if len(artists) > 26 {
-		artists = artists[:26]
-	}
+	/*
+		// limit for testing
+		if len(artists) > 26 {
+			artists = artists[:26]
+		}
+	*/
 
-	for i := range artists {
+	for i, artist := range artists {
 
-		artistPath := filepath.Join(musicRoot, artists[i].Folder)
-		entries, err := os.ReadDir(artistPath)
+		artistPath := filepath.Join(config.MusicRoot, artists[i].Folder)
+		albumEntries, err := os.ReadDir(artistPath)
 		checkFatal(err)
 
-		for _, e := range entries {
+		for _, e := range albumEntries {
 			if e.IsDir() {
-				name, year, err := getAlbumInfo(e.Name())
 
-				if err != nil {
-					fmt.Println(err)
-					fmt.Println(name, year)
-				}
-				// checkFatal(err)
+				albumFolder := e.Name()
+				name, year, err := getAlbumInfo(albumFolder)
+				check(err)
+
+				albumPath := filepath.Join(config.MusicRoot, artist.Folder, albumFolder)
+
+				tracks, err := collectTracks(albumPath)
+				checkFatal(err)
 
 				album := model.Album{
 					Name:   name,
 					Year:   year,
-					Folder: filepath.Join(e.Name()),
+					Folder: albumFolder,
+					Tracks: tracks,
 				}
 
 				artists[i].Albums = append(artists[i].Albums, album)
@@ -95,67 +96,50 @@ func SyncLibrary() {
 		}
 	}
 
-	printAll(artists)
+	// printAll(artists)
 
 	for _, a := range artists {
 		err := saveArtistJSON(a)
 		checkFatal(err)
 	}
+}
 
-	/*
-		for _, artistPath := range artists {
-			artistInfo, err := fs.Stat(fs.FS(os.DirFS("/")), artistPath)
-			if err != nil || !artistInfo.IsDir() {
-				continue
-			}
-			artistName := filepath.Base(artistPath)
+func collectTracks(albumPath string) ([]model.Track, error) {
 
-			albums, err := filepath.Glob(filepath.Join(artistPath, "*"))
-			if err != nil {
-				log.Println("Error reading albums:", err)
-				continue
-			}
+	var tracks []model.Track
 
-			for _, albumPath := range albums {
-				albumInfo, err := fs.Stat(fs.FS(os.DirFS("/")), albumPath)
-				if err != nil || !albumInfo.IsDir() {
-					continue
-				}
-				albumName := filepath.Base(albumPath)
-
-				// Collect tracks
-				files, err := filepath.Glob(filepath.Join(albumPath, "*"))
-				if err != nil {
-					log.Println("Error reading tracks:", err)
-					continue
-				}
-
-				for _, file := range files {
-					ext := strings.ToLower(filepath.Ext(file))
-					if ext != ".mp3" && ext != ".flac" {
-						continue
-					}
-
-					trackName := strings.TrimSuffix(filepath.Base(file), ext)
-					t := model.Track{
-						Path:   file,
-						Artist: artistName,
-						Album:  albumName,
-						Name:   trackName,
-						Ext:    ext,
-					}
-					tracks = append(tracks, t)
-				}
-			}
+	err := filepath.WalkDir(albumPath, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
-	*/
 
-	/*
-		// Print all found tracks
-		for _, t := range tracks {
-			fmt.Printf("[%s] %s - %s (%s)\n", t.Ext, t.Artist, t.Album, t.Name)
+		// skip directories
+		if d.IsDir() {
+			return nil
 		}
-	*/
+
+		ext := strings.ToLower(filepath.Ext(d.Name()))
+		if ext != ".flac" && ext != ".mp3" {
+			fmt.Println(ext)
+			return nil
+		}
+
+		// relative path preserves disc folders
+		relPath, err := filepath.Rel(albumPath, path)
+		check(err)
+
+		name := strings.TrimSuffix(relPath, ext)
+
+		tracks = append(tracks, model.Track{
+			File:      relPath, // relative path including disc folder
+			Name:      name,
+			Extension: ext,
+		})
+
+		return nil
+	})
+
+	return tracks, err
 }
 
 func saveArtistJSON(a model.Artist) error {
@@ -169,28 +153,7 @@ func saveArtistJSON(a model.Artist) error {
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
 
-	fmt.Printf("%s saved \n", filePath)
+	// fmt.Printf("%s saved \n", filePath)
 
 	return enc.Encode(a)
-}
-
-func printAll(artists []model.Artist) {
-	for _, artist := range artists {
-		fmt.Printf("[%s] %s \n", artist.Folder, artist.Name)
-		for _, album := range artist.Albums {
-			fmt.Printf("    %s \n", album.Name)
-		}
-	}
-}
-
-func checkFatal(err error) {
-	if err != nil {
-		log.Fatal(err)
-	}
-}
-
-func check(err error) {
-	if err != nil {
-		log.Println("Error:", err)
-	}
 }
